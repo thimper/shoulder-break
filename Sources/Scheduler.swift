@@ -16,6 +16,8 @@ final class Scheduler {
     private var sleepObserver: NSObjectProtocol?
     /// 合盖入睡的时刻,用来算醒来时到底睡了多久
     private var sleptAt: Date?
+    /// 屏幕锁上的时刻,用来算解锁时到底锁了多久
+    private var lockedAt: Date?
 
     /// 菜单栏用它来刷新显示
     var onStateChanged: (() -> Void)?
@@ -77,6 +79,24 @@ final class Scheduler {
         let nowDate = Date()
         let now = nowDate.timeIntervalSince1970
         var changed = false
+
+        // 屏幕锁着(含锁屏、屏保、切去别的用户)= 人不在电脑前,肩膀没在受累。
+        // 这段时间整个计时冻住不动,解锁时再按「锁了多久」一次性补偿,
+        // 规则跟休眠完全一致。
+        if ScreenLock.isLocked || !ScreenLock.isOnConsole {
+            if lockedAt == nil {
+                lockedAt = nowDate
+                PreWarnController.shared.hide()
+                preWarnShown = false
+                Log.info("屏幕已锁定,计时暂停")
+            }
+            return
+        }
+        if let from = lockedAt {
+            lockedAt = nil
+            handleUnlock(lockedFor: nowDate.timeIntervalSince(from), at: nowDate)
+            return
+        }
 
         // 暂停到期
         if state.pausedUntil > 0 && state.pausedUntil <= now {
@@ -142,16 +162,6 @@ final class Scheduler {
             preWarnShown = false
             PreWarnController.shared.hide()
 
-            // 屏幕锁着 / 切到了别的用户 —— 人根本不在,弹了也是白弹
-            if ScreenLock.isLocked || !ScreenLock.isOnConsole {
-                Log.info("屏幕处于锁定状态,跳过本次并重排")
-                History.append(.skippedIdle, snoozeUsed: state.snoozeUsed)
-                state.nextFireAt = computeNextFire(from: nowDate).timeIntervalSince1970
-                state.save()
-                onStateChanged?()
-                return
-            }
-
             // 人已经离开电脑,本身就是在休息,不用弹
             let idle = Idle.seconds()
             if config.idleSkipSeconds > 0 && idle >= Double(config.idleSkipSeconds) {
@@ -188,6 +198,13 @@ final class Scheduler {
             return
         }
 
+        // 合盖通常先锁屏再入睡:计时早就被锁屏冻住了,睡掉的这段已经含在
+        // 「锁了多久」里,解锁时会一次性补上,这里再补一遍就成双倍了
+        if lockedAt != nil {
+            Log.info("唤醒时屏幕仍锁着,计时保持冻结,解锁后统一补偿")
+            return
+        }
+
         let resetThreshold = Double(config.sleepResetMinutes) * 60
         if slept >= resetThreshold {
             state.nextFireAt = computeNextFire(from: Date()).timeIntervalSince1970
@@ -203,6 +220,22 @@ final class Scheduler {
         }
         onStateChanged?()
         tick()
+    }
+
+    /// 锁屏这段时间人不在电脑前,跟休眠同一套规则:
+    /// 锁得久 = 已经歇过了,重新开始完整计时;
+    /// 只锁一小会儿 = 把锁掉的时间补回去接着算。
+    private func handleUnlock(lockedFor locked: TimeInterval, at nowDate: Date) {
+        if locked >= Double(config.sleepResetMinutes) * 60 {
+            state.nextFireAt = computeNextFire(from: nowDate).timeIntervalSince1970
+            Log.info("锁屏 \(Int(locked / 60)) 分钟(超过 \(config.sleepResetMinutes) 分钟), " +
+                     "当作已经离开休息过,重新开始计时:\(describeNextFire())")
+        } else {
+            state.nextFireAt += locked
+            Log.info("锁屏 \(Int(locked)) 秒,把这段时间补回去,下一次:\(describeNextFire())")
+        }
+        state.save()
+        onStateChanged?()
     }
 
     // MARK: - 触发
@@ -337,6 +370,17 @@ final class Scheduler {
         }
         sleptAt = Date().addingTimeInterval(-seconds)
         handleWake()
+    }
+
+    /// 调试用:假装刚锁屏 N 秒。遮罩开着就顺延倒计时,
+    /// 没开就按真实解锁的规则重排下一次提醒。
+    func simulateLock(seconds: TimeInterval) {
+        if OverlayController.shared.isActive {
+            OverlayController.shared.simulateLock(seconds: seconds)
+            return
+        }
+        lockedAt = nil
+        handleUnlock(lockedFor: seconds, at: Date())
     }
 
     func panic() {

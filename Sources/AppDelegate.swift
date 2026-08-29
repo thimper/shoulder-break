@@ -37,6 +37,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Scheduler.shared.simulateSleep(seconds: secs)
                 return
             }
+            // 调试用:simulate-lock:90 = 假装刚锁屏 90 秒
+            if command.hasPrefix("simulate-lock:"),
+               let secs = Double(command.dropFirst("simulate-lock:".count)) {
+                Log.info("收到模拟锁屏 \(Int(secs)) 秒")
+                Scheduler.shared.simulateLock(seconds: secs)
+                return
+            }
             Log.warn("收到未知命令:\(command)")
         }
         menuBar.refresh()
