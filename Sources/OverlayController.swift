@@ -49,6 +49,8 @@ final class OverlayController {
     private var resignObserver: NSObjectProtocol?
 
     private var sleptAt: Date?
+    /// 活动期间屏幕被锁上的时刻,用来算解锁时该顺延多久
+    private var lockedAt: Date?
     private var escDownAt: Date?
     private var endsAt: Date = .distantFuture
     /// 上一次心跳的时刻。两次心跳之间隔太久 = 中间被系统冻结(合盖睡眠)过
@@ -154,6 +156,7 @@ final class OverlayController {
         if let o = sleepObserver { ws.removeObserver(o); sleepObserver = nil }
         if let o = wakeObserver { ws.removeObserver(o); wakeObserver = nil }
         sleptAt = nil
+        lockedAt = nil
 
         for w in windows { w.orderOut(nil); w.close() }
         windows.removeAll()
@@ -314,6 +317,14 @@ final class OverlayController {
         guard isActive, !model.finished else { return }
         let now = Date()
 
+        // 屏幕锁着期间倒计时整个冻住,不然人不在座位上,这套活动会自己走完。
+        // 锁没锁交给看门狗每秒查一次——查系统会话状态不便宜,
+        // 20 毫秒一跳的心跳里查不起。
+        if lockedAt != nil {
+            lastTickAt = now
+            return
+        }
+
         // 兜底:万一没收到睡眠通知,靠心跳间隔发现自己被冻结过。
         // 正常心跳是 20 毫秒一次,隔了好几秒说明中间没在跑。
         let gap = now.timeIntervalSince(lastTickAt)
@@ -359,6 +370,11 @@ final class OverlayController {
     /// 调试用:假装刚睡了 N 秒,用来验证顺延逻辑,不用真让机器睡
     func simulateSleep(seconds: TimeInterval) {
         extendDeadline(by: seconds, reason: "模拟睡眠")
+    }
+
+    /// 调试用:假装刚锁屏 N 秒,不用真去锁屏等着
+    func simulateLock(seconds: TimeInterval) {
+        extendDeadline(by: seconds, reason: "模拟锁屏")
     }
 
     private func startAudio(muted: Bool) {
@@ -417,6 +433,21 @@ final class OverlayController {
     /// 被别的应用抢走焦点(比如某些通知或输入法)时立刻抢回来。
     private func watchdog() {
         guard isActive else { return }
+
+        // 锁屏时人不在座位上,窗口也拿不到前台(系统开了安全输入模式),
+        // 抢焦点纯属白费力气;这段时间更不该算进锻炼时长。
+        if ScreenLock.isLocked || !ScreenLock.isOnConsole {
+            if lockedAt == nil {
+                lockedAt = Date()
+                Log.info("活动期间屏幕被锁定,倒计时暂停")
+            }
+            return
+        }
+        if let from = lockedAt {
+            lockedAt = nil
+            extendDeadline(by: Date().timeIntervalSince(from), reason: "屏幕锁定")
+        }
+
         if !NSApp.isActive {
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -455,6 +486,8 @@ final class OverlayController {
         ) { [weak self] _ in
             guard let self, self.isActive, let from = self.sleptAt else { return }
             self.sleptAt = nil
+            // 锁屏冻结已经把睡掉的这段一起算进去了,解锁时会统一顺延,别补两遍
+            guard self.lockedAt == nil else { return }
             let slept = Date().timeIntervalSince(from)
             guard slept > 1 else { return }
             self.extendDeadline(by: slept, reason: "系统睡眠")
